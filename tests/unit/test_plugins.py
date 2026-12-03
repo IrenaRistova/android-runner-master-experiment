@@ -11,7 +11,9 @@ import subprocess
 import datetime
 from collections import OrderedDict
 
+import pandas as pd
 from AndroidRunner.Plugins.android.Android import Android
+from AndroidRunner.Plugins.batterymanager.Batterymanager import Batterymanager
 from AndroidRunner.Plugins.frametimes.Frametimes import Frametimes
 from AndroidRunner.Plugins.garbagecollection.Garbagecollection import Garbagecollection
 from AndroidRunner.Plugins.Profiler import Profiler
@@ -1100,3 +1102,44 @@ class TestGarbagecollectionPlugin(object):
         assert rows[0] == ['garbage_collection_count']
         assert sorted(rows[1:]) == [['3'], ['5']]
 
+
+class TestBatterymanagerPlugin(object):
+
+    def test_trapezoid_method(self):
+        df = pd.DataFrame({'power': [1.0, 2.0, 3.0], 'Timestamp': [0.0, 1.0, 2.0]})
+
+        assert Batterymanager.trapezoid_method(df) == pytest.approx(4.0)
+
+    @patch('AndroidRunner.Plugins.batterymanager.Batterymanager.np')
+    def test_trapezoid_method_numpy_without_trapezoid(self, np_mock):
+        # NumPy < 2.0 only provides trapz
+        del np_mock.trapezoid
+        np_mock.trapz.return_value = 4.0
+        df = pd.DataFrame({'power': [1.0, 2.0, 3.0], 'Timestamp': [0.0, 1.0, 2.0]})
+
+        assert Batterymanager.trapezoid_method(df) == 4.0
+        np_mock.trapz.assert_called_once()
+
+    def test_aggregate_batterymanager_runs(self, tmpdir):
+        tmpdir.join('device_id_run1.csv').write('Timestamp,BATTERY_PROPERTY_CURRENT_NOW,EXTRA_VOLTAGE\n'
+                                                '1000,-500000,4000\n'
+                                                '2000,-500000,4000\n'
+                                                '3000,-500000,4000\n')
+
+        runs = Batterymanager.aggregate_batterymanager_runs(str(tmpdir))
+
+        assert len(runs) == 1
+        assert 'Timestamp' not in runs.columns
+        assert 'power' not in runs.columns
+        assert runs['Avg power (W)'][0] == pytest.approx(2.0)
+        assert runs['Energy trapz (J)'][0] == pytest.approx(4.0)
+
+    def test_aggregate_batterymanager_runs_without_power_columns(self, tmpdir):
+        tmpdir.join('device_id_run1.csv').write('Timestamp,EXTRA_LEVEL\n'
+                                                '1000,50\n'
+                                                '2000,49\n')
+
+        runs = Batterymanager.aggregate_batterymanager_runs(str(tmpdir))
+
+        assert 'Timestamp' not in runs.columns
+        assert runs['EXTRA_LEVEL'][0] == pytest.approx(49.5)
