@@ -1,5 +1,6 @@
 import copy
 import csv
+import os
 import os.path as op
 
 import pytest
@@ -12,6 +13,7 @@ from collections import OrderedDict
 
 from AndroidRunner.Plugins.android.Android import Android
 from AndroidRunner.Plugins.frametimes.Frametimes import Frametimes
+from AndroidRunner.Plugins.garbagecollection.Garbagecollection import Garbagecollection
 from AndroidRunner.Plugins.Profiler import Profiler
 from AndroidRunner.Plugins.Profiler import ProfilerException
 from AndroidRunner.Plugins.trepn.Trepn import Trepn
@@ -1005,4 +1007,96 @@ class TestFrametimesPlugin(object):
             frametimes_plugin.get_frame_times(mock_device, 'com.example.app')
 
         assert str(exception.value) == 'FrameTimes Profiler: No process found for: com.example.app'
+
+
+class TestGarbagecollectionPlugin(object):
+    LOGCAT = [
+        '03-03 14:35:46.123  1234  1240 I com.example.app: Background concurrent copying GC freed 63218(3MB) '
+        'AllocSpace objects, 18(744KB) LOS objects, 49% free, 4MB/9MB, paused 63us total 102.734ms\n',
+        '12-01 10:00:00.000  1234  1240 I com.example.app: Background young concurrent mark compact GC freed '
+        '3253KB AllocSpace bytes, 6(120KB) LOS objects, 59% free, 4867KB/11MB, paused 1.072ms,4.567ms total 30.106ms\n',
+        '12-01 10:00:01.000  1234  1234 I com.example.app: Explicit concurrent mark compact GC freed 1024KB '
+        'AllocSpace bytes, 0(0B) LOS objects, 49% free, 4MB/8MB, paused 0.5ms total 12.1ms\n',
+        '12-01 10:00:02.000  1234  1240 I com.example.app: Waiting for a blocking GC Alloc\n',
+        '12-01 10:00:03.000   567   600 I ActivityManager: Displayed com.example.app/.MainActivity: +350ms\n',
+    ]
+
+    @pytest.fixture()
+    def mock_device(self):
+        device = Mock()
+        device.id = 'device_id'
+        return device
+
+    @pytest.fixture()
+    def gc_plugin(self, tmpdir):
+        plugin = Garbagecollection({}, {})
+        plugin.set_output(str(tmpdir))
+        return plugin
+
+    @staticmethod
+    def read_total(output_dir):
+        total_files = [f for f in os.listdir(output_dir) if f.startswith('total_')]
+        assert len(total_files) == 1
+        with open(op.join(output_dir, total_files[0])) as total:
+            return total.read().split()
+
+    def test_start_profiling_logcat_output_in_output_dir(self, gc_plugin, mock_device, tmpdir):
+        gc_plugin.start_profiling(mock_device)
+
+        assert op.dirname(gc_plugin.logcat_output) == str(tmpdir)
+
+    def test_collect_results(self, gc_plugin, mock_device, tmpdir):
+        def pull(remote, local):
+            with open(local, 'w') as f:
+                f.writelines(self.LOGCAT)
+            return b'1 file pulled'
+
+        mock_device.pull.side_effect = pull
+        gc_plugin.start_profiling(mock_device)
+
+        gc_plugin.collect_results(mock_device)
+
+        assert mock_device.mock_calls[0] == call.shell('logcat -f /data/local/tmp/logcat.txt -d')
+        assert mock_device.mock_calls[1] == call.pull('/data/local/tmp/logcat.txt', gc_plugin.logcat_output)
+        mock_device.shell.assert_any_call('rm -f /data/local/tmp/logcat.txt')
+        # Both the old and the new ART log formats are counted
+        assert self.read_total(str(tmpdir)) == ['garbage_collection_count', '3']
+        assert not op.exists(gc_plugin.logcat_output)
+
+    @pytest.mark.parametrize('pull_result', [None, b'', b'adb: error: failed to stat remote object'])
+    @patch('logging.Logger.critical')
+    def test_collect_results_pull_failed(self, logger_critical, pull_result, gc_plugin, mock_device, tmpdir):
+        mock_device.pull.return_value = pull_result
+        gc_plugin.start_profiling(mock_device)
+
+        gc_plugin.collect_results(mock_device)
+
+        logger_critical.assert_called_once()
+        mock_device.shell.assert_any_call('rm -f /data/local/tmp/logcat.txt')
+        assert os.listdir(str(tmpdir)) == []
+
+    @patch('logging.Logger.critical')
+    def test_collect_results_pulled_file_empty(self, logger_critical, gc_plugin, mock_device, tmpdir):
+        def pull(remote, local):
+            open(local, 'w').close()
+            return b'1 file pulled'
+
+        mock_device.pull.side_effect = pull
+        gc_plugin.start_profiling(mock_device)
+
+        gc_plugin.collect_results(mock_device)
+
+        logger_critical.assert_called_once()
+        assert not [f for f in os.listdir(str(tmpdir)) if f.startswith('total_')]
+
+    def test_aggregate_subject(self, gc_plugin, tmpdir):
+        tmpdir.join('total_device_id_1.csv').write('garbage_collection_count\n3\n')
+        tmpdir.join('total_device_id_2.csv').write('garbage_collection_count\n5\n')
+
+        gc_plugin.aggregate_subject()
+
+        with open(op.join(str(tmpdir), 'all_garbage_collection_counts.csv')) as output:
+            rows = list(csv.reader(output))
+        assert rows[0] == ['garbage_collection_count']
+        assert sorted(rows[1:]) == [['3'], ['5']]
 
