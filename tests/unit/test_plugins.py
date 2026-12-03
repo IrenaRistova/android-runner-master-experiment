@@ -8,6 +8,8 @@ from lxml.etree import ElementTree
 import paths
 import subprocess
 import datetime
+from collections import OrderedDict
+
 from AndroidRunner.Plugins.android.Android import Android
 from AndroidRunner.Plugins.Profiler import Profiler
 from AndroidRunner.Plugins.Profiler import ProfilerException
@@ -353,6 +355,91 @@ class TestAndroidPlugin(object):
         assert len(aggregated_final_rows) == 2
         assert aggregated_final_rows['android_cpu'] == '19.017852474323064'
         assert aggregated_final_rows['android_mem'] == '1280213.4222222222'
+
+    def test_get_mem_usage_app_summary_line(self, android_plugin, mock_device):
+        mock_device.shell.return_value = '  TOTAL PSS:    20411            TOTAL RSS:    80312       TOTAL SWAP PSS:      980'
+
+        mem_usage = android_plugin.get_mem_usage(mock_device, 'com.google.android.calendar')
+
+        assert mem_usage == "20411"
+
+    def test_get_mem_usage_app_header_only(self, android_plugin, mock_device):
+        # Output of "dumpsys meminfo <app>" when dumping the app process fails
+        header_only = 'Applications Memory Usage (in Kilobytes):\n' \
+                      'Uptime: 2389165 Realtime: 2389165\n\n' \
+                      '** MEMINFO in pid 12345 [com.example.app] **\n' \
+                      'Got RemoteException! android.os.DeadObjectException'
+        mock_device.shell.side_effect = ['', header_only]
+
+        with pytest.raises(Exception) as exception:
+            android_plugin.get_mem_usage(mock_device, 'com.example.app')
+
+        assert 'Android Profiler: could not parse memory usage' in str(exception.value)
+
+    @patch('timeit.default_timer')
+    @patch('threading.Timer')
+    @patch('AndroidRunner.Plugins.android.Android.Android.get_cpu_usage')
+    @patch('AndroidRunner.Plugins.android.Android.Android.get_mem_usage')
+    def test_get_data_device_error_releases_lock(self, get_mem_usage_mock, get_cpu_usage_mock, timer_mock,
+                                                 timeit_mock, android_plugin, mock_device):
+        timeit_mock.side_effect = [100, 200]
+        mock_device.shell.return_value = 'device_time'
+        get_cpu_usage_mock.return_value = "cpu_usage"
+        get_mem_usage_mock.side_effect = Exception('Android Profiler: No process found for: app')
+        android_plugin.profile = True
+        old_data = copy.deepcopy(android_plugin.data)
+
+        android_plugin.get_data(mock_device, 'app')
+
+        assert not android_plugin.lock.locked()
+        assert android_plugin.data == old_data
+        timer_mock.assert_called_once()
+        android_plugin.stop_profiling(mock_device)
+        assert android_plugin.profile is False
+
+    @patch('timeit.default_timer')
+    @patch('threading.Timer')
+    @patch('AndroidRunner.Plugins.android.Android.Android.get_cpu_usage')
+    def test_get_data_no_reschedule_after_stop(self, get_cpu_usage_mock, timer_mock, timeit_mock,
+                                               android_plugin, mock_device):
+        timeit_mock.side_effect = [100, 200]
+        mock_device.shell.return_value = 'device_time'
+        android_plugin.data_points = ['cpu']
+        android_plugin.profile = True
+
+        def stop_while_sampling(device):
+            android_plugin.profile = False
+            return 'cpu_usage'
+
+        get_cpu_usage_mock.side_effect = stop_while_sampling
+
+        android_plugin.get_data(mock_device, 'app')
+
+        assert not android_plugin.lock.locked()
+        timer_mock.assert_not_called()
+
+    def test_aggregate_android_subject_no_runs(self, android_plugin, tmpdir):
+        test_logs_aggregated = android_plugin.aggregate_android_subject(str(tmpdir))
+
+        assert test_logs_aggregated == OrderedDict()
+
+    def test_aggregate_android_subject_skips_empty_run(self, android_plugin, fixture_dir, tmpdir):
+        source_file = op.join(fixture_dir, 'android_subject_result', 'KYVKK16119600056_2019.03.03_153604.csv')
+        with open(source_file) as source:
+            tmpdir.join('device_run1.csv').write(source.read())
+        tmpdir.join('device_run2.csv').write('datetime,cpu,mem\n')
+
+        test_logs_aggregated = android_plugin.aggregate_android_subject(str(tmpdir))
+
+        assert test_logs_aggregated['android_cpu'] == pytest.approx(0.94)
+        assert test_logs_aggregated['android_mem'] == pytest.approx(1135048.4)
+
+    def test_aggregate_android_final_no_aggregated_file(self, android_plugin, tmpdir):
+        tmpdir.join('device_run1.csv').write('datetime,cpu,mem\n')
+
+        aggregated_final_rows = android_plugin.aggregate_android_final(str(tmpdir))
+
+        assert aggregated_final_rows == OrderedDict()
 
 class TestPerfettoPlugin(object):
 
