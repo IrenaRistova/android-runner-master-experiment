@@ -11,6 +11,7 @@ import datetime
 from collections import OrderedDict
 
 from AndroidRunner.Plugins.android.Android import Android
+from AndroidRunner.Plugins.frametimes.Frametimes import Frametimes
 from AndroidRunner.Plugins.Profiler import Profiler
 from AndroidRunner.Plugins.Profiler import ProfilerException
 from AndroidRunner.Plugins.trepn.Trepn import Trepn
@@ -928,3 +929,80 @@ class TestTrepnPlugin(object):
         assert aggregated_final_rows['Battery Power* [uW] (Raw)'] == '2301245.088235294'
         assert aggregated_final_rows['Battery Temperature [1/10 C]'] == '300.0'
         assert aggregated_final_rows['Memory Usage [KB]'] == '2650836.2352941176'
+
+class TestFrametimesPlugin(object):
+    # Column names as printed by "dumpsys gfxinfo <app> framestats"
+    LEGACY_COLUMNS = ['Flags', 'IntendedVsync', 'Vsync', 'OldestInputEvent', 'NewestInputEvent',
+                      'HandleInputStart', 'AnimationStart', 'PerformTraversalsStart', 'DrawStart', 'SyncQueued',
+                      'SyncStart', 'IssueDrawCommandsStart', 'SwapBuffers', 'FrameCompleted',
+                      'DequeueBufferDuration', 'QueueBufferDuration', 'GpuCompleted']
+    CURRENT_COLUMNS = ['Flags', 'FrameTimelineVsyncId', 'IntendedVsync', 'Vsync', 'InputEventId',
+                       'HandleInputStart', 'AnimationStart', 'PerformTraversalsStart', 'DrawStart', 'FrameDeadline',
+                       'FrameInterval', 'FrameStartTime', 'SyncQueued', 'SyncStart', 'IssueDrawCommandsStart',
+                       'SwapBuffers', 'FrameCompleted', 'DequeueBufferDuration', 'QueueBufferDuration',
+                       'GpuCompleted', 'SwapBuffersCompleted', 'DisplayPresentTime', 'CommandSubmissionCompleted']
+
+    @pytest.fixture()
+    def mock_device(self):
+        return Mock()
+
+    @pytest.fixture()
+    def frametimes_plugin(self):
+        return Frametimes({'sample_interval': 100}, {})
+
+    @staticmethod
+    def framestats_output(columns, frames, header=True):
+        """Builds framestats output with one row per (IntendedVsync, FrameCompleted) pair"""
+        lines = ['---PROFILEDATA---']
+        if header:
+            lines.append(','.join(columns) + ',')
+        for intended_vsync, frame_completed in frames:
+            row = [str(1000 + i) for i in range(len(columns))]
+            row[0] = '0'
+            row[columns.index('IntendedVsync')] = str(intended_vsync)
+            row[columns.index('FrameCompleted')] = str(frame_completed)
+            lines.append(','.join(row) + ',')
+        lines.append('---PROFILEDATA---')
+        return '\n'.join(lines)
+
+    def test_get_frame_times_legacy_format(self, frametimes_plugin, mock_device):
+        frames = [(5000000, 15000000), (25000000, 50000000)]
+        mock_device.shell.return_value = self.framestats_output(self.LEGACY_COLUMNS, frames)
+
+        result = list(frametimes_plugin.get_frame_times(mock_device, 'com.example.app'))
+
+        assert result == [list(frame) for frame in frames]
+
+    def test_get_frame_times_current_format(self, frametimes_plugin, mock_device):
+        frames = [(5000000, 15000000), (25000000, 50000000)]
+        mock_device.shell.return_value = self.framestats_output(self.CURRENT_COLUMNS, frames)
+
+        result = list(frametimes_plugin.get_frame_times(mock_device, 'com.example.app'))
+
+        assert result == [list(frame) for frame in frames]
+
+    def test_get_frame_times_multiple_windows(self, frametimes_plugin, mock_device):
+        first = self.framestats_output(self.CURRENT_COLUMNS, [(5000000, 15000000)])
+        second = self.framestats_output(self.CURRENT_COLUMNS, [(25000000, 50000000)])
+        mock_device.shell.return_value = first + '\n' + second
+
+        result = list(frametimes_plugin.get_frame_times(mock_device, 'com.example.app'))
+
+        assert result == [[5000000, 15000000], [25000000, 50000000]]
+
+    def test_get_frame_times_without_header_uses_legacy_columns(self, frametimes_plugin, mock_device):
+        mock_device.shell.return_value = self.framestats_output(self.LEGACY_COLUMNS, [(5000000, 15000000)],
+                                                                header=False)
+
+        result = list(frametimes_plugin.get_frame_times(mock_device, 'com.example.app'))
+
+        assert result == [[5000000, 15000000]]
+
+    def test_get_frame_times_no_process(self, frametimes_plugin, mock_device):
+        mock_device.shell.return_value = 'No process found for: com.example.app'
+
+        with pytest.raises(Exception) as exception:
+            frametimes_plugin.get_frame_times(mock_device, 'com.example.app')
+
+        assert str(exception.value) == 'FrameTimes Profiler: No process found for: com.example.app'
+
