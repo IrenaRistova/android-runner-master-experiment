@@ -14,6 +14,13 @@ class NativeExperiment(Experiment):
         self.experiment_args = config.get('experiment_args', [0]) # Just a single argument, if none are specified
         super(NativeExperiment, self).__init__(config, progress, restart)
         self.pre_installed_apps = config.get('apps', [])
+        # Overrides the package name derived from the APK file name, for APKs not named after their package
+        self.application_id = config.get('application_id')
+        if self.application_id is not None:
+            Tests.is_string(self.application_id)
+        # Set when the interaction scripts already last the whole duration, so the window is not doubled
+        self.interaction_covers_duration = Tests.is_valid_option(config.get('interaction_covers_duration', False),
+                                                                 valid_options=[True, False])
         for apk in config.get('paths', []):
             if not op.isfile(apk):
                 raise ConfigError('File %s not found' % apk)
@@ -35,7 +42,7 @@ class NativeExperiment(Experiment):
             self.logger.info('APK: %s' % filename)
             if filename not in device.get_app_list():
                 device.install(path)
-            self.package = op.splitext(op.basename(path))[0]
+            self.package = self.application_id or op.splitext(filename)[0]
 
     def get_run_count(self):
         return self.repetitions * len(self.experiment_args)
@@ -53,7 +60,8 @@ class NativeExperiment(Experiment):
 
     def interaction(self, device, path, run, *args, **kwargs):
         super(NativeExperiment, self).interaction(device, path, run, *args, **kwargs)
-        time.sleep(self.duration)
+        if not self.interaction_covers_duration:
+            time.sleep(self.duration)
 
     def after_run(self, device, path, run, *args, **kwargs):
         self.before_close(device, path, run)

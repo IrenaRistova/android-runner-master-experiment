@@ -1251,6 +1251,32 @@ class TestNativeExperiment(object):
         experiment.assert_called_once_with(config, None, False)
         isfile.assert_called_once_with(test_paths[0])
 
+    @patch('AndroidRunner.Experiment.Experiment.__init__')
+    def test_init_new_options_default(self, experiment):
+        native_experiment = NativeExperiment({}, None, False)
+
+        assert native_experiment.application_id is None
+        assert native_experiment.interaction_covers_duration is False
+
+    @patch('AndroidRunner.Experiment.Experiment.__init__')
+    def test_init_new_options_set(self, experiment):
+        config = {'application_id': 'com.test.app', 'interaction_covers_duration': True}
+
+        native_experiment = NativeExperiment(config, None, False)
+
+        assert native_experiment.application_id == 'com.test.app'
+        assert native_experiment.interaction_covers_duration is True
+
+    @patch('AndroidRunner.Experiment.Experiment.__init__')
+    def test_init_application_id_not_string(self, experiment):
+        with pytest.raises(ConfigError):
+            NativeExperiment({'application_id': 123}, None, False)
+
+    @patch('AndroidRunner.Experiment.Experiment.__init__')
+    def test_init_interaction_covers_duration_not_boolean(self, experiment):
+        with pytest.raises(ConfigError):
+            NativeExperiment({'interaction_covers_duration': 'true'}, None, False)
+
     @patch('AndroidRunner.Experiment.Experiment.cleanup')
     def test_cleanup_app_not_installed(self, cleanup, native_experiment):
         mock_device = Mock()
@@ -1332,6 +1358,32 @@ class TestNativeExperiment(object):
 
         before_run_subject.assert_called_once_with(mock_device, path)
         mock_device.get_app_list.assert_called_once()
+        mock_device.install.assert_called_once_with(path)
+        assert native_experiment.package == 'com.test.app'
+
+    @patch('AndroidRunner.Experiment.Experiment.before_run_subject')
+    def test_before_run_subject_application_id_already_installed(self, before_run_subject, native_experiment):
+        mock_device = Mock()
+        path = os.path.join('test', 'renamed_build.apk')
+        mock_device.get_app_list.return_value = ['com.test.app']
+        native_experiment.application_id = 'com.test.app'
+
+        native_experiment.before_run_subject(mock_device, path)
+
+        before_run_subject.assert_called_once_with(mock_device, path)
+        mock_device.install.assert_called_once_with(path)
+        assert native_experiment.package == 'com.test.app'
+
+    @patch('AndroidRunner.Experiment.Experiment.before_run_subject')
+    def test_before_run_subject_application_id_not_installed(self, before_run_subject, native_experiment):
+        mock_device = Mock()
+        path = os.path.join('test', 'renamed_build.apk')
+        mock_device.get_app_list.return_value = ['renamed_build']
+        native_experiment.application_id = 'com.test.app'
+
+        native_experiment.before_run_subject(mock_device, path)
+
+        before_run_subject.assert_called_once_with(mock_device, path)
         mock_device.install.assert_called_once_with(path)
         assert native_experiment.package == 'com.test.app'
 
@@ -1420,6 +1472,19 @@ class TestNativeExperiment(object):
         expected_calls = [call.interaction_managed(mock_device, path, run, *args, **kwargs),
                           call.sleep_managed(native_experiment.duration)]
         assert mock_manager.mock_calls == expected_calls
+
+    @patch('time.sleep')
+    @patch('AndroidRunner.Experiment.Experiment.interaction')
+    def test_interaction_covers_duration(self, interaction, sleep, native_experiment):
+        mock_device = Mock()
+        path = 'test/path'
+        run = 123456789
+        native_experiment.interaction_covers_duration = True
+
+        native_experiment.interaction(mock_device, path, run)
+
+        interaction.assert_called_once_with(mock_device, path, run)
+        assert sleep.call_count == 0
 
     @patch('AndroidRunner.Experiment.Experiment.after_last_run')
     def test_after_last_run_pre_installed(self, after_last_run, native_experiment):
